@@ -1,0 +1,1694 @@
+feature:
+  name: preprocessor
+  description: "ISO C11 preprocessor implementing translation phases 2-4: line splicing, comment replacement, directive processing, and macro expansion"
+
+specifications:
+  # ============================================================================
+  # TIER 1: FEATURE-LEVEL SPECIFICATIONS
+  # ============================================================================
+  
+  - annotation:
+      type: feature
+      tag: feature.preprocessor
+      text: "Complete ISO C11 preprocessor with GCC extensions"
+      acceptance_criteria:
+        - "Given C source with backslash-newline, when preprocessed, then lines joined"
+        - "Given block/line comments, when preprocessed, then replaced/stripped"
+        - "Given #define and usage, when preprocessed, then macro expanded"
+        - "Given function-like macro with args, when preprocessed, then args substituted"
+        - "Given # and ## operators, when preprocessed, then stringification/pasting works"
+        - "Given conditional directives, when preprocessed, then correct branches selected"
+        - "Given #include directive, when preprocessed, then file content included"
+        - "Given include guards or #pragma once, when re-included, then not duplicated"
+        - "Given predefined macros, when preprocessed, then correct values"
+        - "Given #pragma directives, when preprocessed, then synthetic tokens emitted"
+        - "Output contains GCC-compatible line markers"
+        - "#error/#warning produce diagnostics with location"
+      scope:
+        in:
+          - "ISO C11 translation phases 2-4"
+          - "All standard preprocessor directives"
+          - "GCC extensions: , ## __VA_ARGS__, #warning, #include_next"
+          - "__has_builtin, __has_attribute, __has_include operators"
+          - "Architecture-specific predefined macros"
+          - "Builtin macro definitions for standard headers"
+        out:
+          - "_Pragma operator (consumed and discarded)"
+          - "#embed directive (C23)"
+          - "Trigraph/digraph translation"
+          - "Floating-point in #if expressions"
+      examples:
+        success:
+          - description: "Object macro expansion"
+            input: "#define X 42\\nint a = X;"
+            output: "\\nint a = 42;"
+          - description: "Function macro with args"
+            input: "#define MAX(a,b) ((a)>(b)?(a):(b))\\nMAX(1,2)"
+            output: "\\n((1)>(2)?(1):(2))"
+          - description: "Conditional compilation"
+            input: "#ifdef FOO\\nyes\\n#else\\nno\\n#endif"
+            output: "\\n\\nno\\n"
+        failure:
+          - description: "#error directive"
+            input: "#error \"Build failed\""
+            error: { message: "Build failed", has_location: true }
+          - description: "Missing include"
+            input: "#include \"nonexistent.h\""
+            error: { message: "cannot find include file", has_location: true }
+      performance:
+        line_rate: ">100K lines/sec on typical C source"
+    status: planned
+
+  # ============================================================================
+  # TIER 2: INTERFACE CONTRACTS
+  # ============================================================================
+
+  - annotation:
+      type: api_contract
+      tag: preprocessor.public_api
+      text: "Preprocessor public interface"
+      interface:
+        struct: Preprocessor
+        methods:
+          - name: new
+            signature: "fn new() -> Self"
+            description: "Create preprocessor with predefined macros loaded"
+          - name: preprocess
+            signature: "fn preprocess(&mut self, source: &str) -> String"
+            description: "Main entry point, returns expanded text with line markers"
+          - name: preprocess_force_include
+            signature: "fn preprocess_force_include(&mut self, content: &str, path: &str)"
+            description: "Process -include file, macros persist"
+          - name: set_filename
+            signature: "fn set_filename(&mut self, name: &str)"
+            description: "Set __FILE__, __BASE_FILE__, push include stack"
+          - name: define_macro
+            signature: "fn define_macro(&mut self, name: &str, value: &str)"
+            description: "Define object-like macro (-D equivalent)"
+          - name: undefine_macro
+            signature: "fn undefine_macro(&mut self, name: &str)"
+            description: "Remove macro (-U equivalent)"
+          - name: add_include_path
+            signature: "fn add_include_path(&mut self, path: &str)"
+            description: "Append to -I search list"
+          - name: add_quote_include_path
+            signature: "fn add_quote_include_path(&mut self, path: &str)"
+            description: "Append to -iquote search list"
+          - name: add_system_include_path
+            signature: "fn add_system_include_path(&mut self, path: &str)"
+            description: "Append to -isystem search list"
+          - name: add_after_include_path
+            signature: "fn add_after_include_path(&mut self, path: &str)"
+            description: "Append to -idirafter search list"
+          - name: set_target
+            signature: "fn set_target(&mut self, target: &str)"
+            description: "Switch architecture macros"
+          - name: errors
+            signature: "fn errors(&self) -> &[PreprocessorDiagnostic]"
+            description: "#error and include failures"
+          - name: warnings
+            signature: "fn warnings(&self) -> &[PreprocessorDiagnostic]"
+            description: "#warning messages"
+          - name: dump_defines
+            signature: "fn dump_defines(&self) -> String"
+            description: "GCC -dM compatible macro dump"
+      location:
+        file: src/frontend/preprocessor/pipeline.rs
+    status: planned
+
+  # ============================================================================
+  # TIER 3: FUNCTION-LEVEL SPECIFICATIONS - pipeline.rs
+  # ============================================================================
+
+  - annotation:
+      type: function_signature
+      tag: pipeline.preprocess
+      signature:
+        name: preprocess
+        params:
+          - name: self
+            type: "&mut Preprocessor"
+          - name: source
+            type: "&str"
+            description: "Raw C source text"
+        returns:
+          type: String
+          description: "Expanded source with line markers"
+      location:
+        file: src/frontend/preprocessor/pipeline.rs
+    status: planned
+
+  - annotation:
+      type: requires
+      tag: pipeline.preprocess.valid_utf8
+      text: "Source must be valid UTF-8 (or PUA-encoded bytes)"
+      target: preprocess
+      examples:
+        valid:
+          - value: "int x = 42;"
+            why: "Valid UTF-8 source"
+        invalid:
+          - value: "[raw bytes 0x80-0xFF without PUA encoding]"
+            why: "Invalid UTF-8 would cause str methods to fail"
+      location:
+        file: src/frontend/preprocessor/pipeline.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: pipeline.preprocess.line_markers
+      text: "Output contains GCC-compatible line markers at file boundaries"
+      target: preprocess
+      examples:
+        valid:
+          - value: "# 1 \"test.c\"\\nint x;"
+            why: "Initial marker followed by content"
+      location:
+        file: src/frontend/preprocessor/pipeline.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: pipeline.preprocess.line_count_preserved
+      text: "Output has same line count as input (inactive lines become blank)"
+      target: preprocess
+      location:
+        file: src/frontend/preprocessor/pipeline.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: pipeline.preprocess.never_internal_markers
+      text: "NEVER leave internal marker bytes (0x01, 0x02, 0x03) in output"
+      category: data_exposure
+      rationale: "These would corrupt lexer parsing"
+      target: preprocess
+      violation_examples:
+        - code: "return output; // without strip_markers()"
+          problem: "Blue-paint markers visible to downstream"
+      location:
+        file: src/frontend/preprocessor/pipeline.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: pipeline.preprocess.never_panic
+      text: "NEVER panic on malformed input"
+      category: silent_failure
+      rationale: "Must collect errors and continue for diagnostic reporting"
+      target: preprocess
+      violation_examples:
+        - code: "line.parse::<i32>().unwrap()"
+          problem: "Panics on non-numeric input"
+      location:
+        file: src/frontend/preprocessor/pipeline.rs
+    status: planned
+
+  - annotation:
+      type: function_signature
+      tag: pipeline.process_directive
+      signature:
+        name: process_directive
+        params:
+          - name: self
+            type: "&mut Preprocessor"
+          - name: line
+            type: "&str"
+            description: "Directive line starting with #"
+        returns:
+          type: "()"
+          description: "Side effects on state"
+      location:
+        file: src/frontend/preprocessor/pipeline.rs
+    status: planned
+
+  - annotation:
+      type: requires
+      tag: pipeline.process_directive.starts_with_hash
+      text: "Line must start with # (after whitespace)"
+      target: process_directive
+      examples:
+        valid:
+          - value: "#define X 1"
+            why: "Standard directive"
+          - value: "  #define X 1"
+            why: "Whitespace before # allowed"
+        invalid:
+          - value: "define X 1"
+            why: "Missing #"
+      location:
+        file: src/frontend/preprocessor/pipeline.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: pipeline.process_directive.updates_state
+      text: "Directive updates appropriate state (macro table, conditional stack, etc.)"
+      target: process_directive
+      location:
+        file: src/frontend/preprocessor/pipeline.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: pipeline.process_directive.never_execute_in_inactive
+      text: "NEVER execute #define/#include in inactive conditional branches (except track nesting)"
+      category: state_corruption
+      rationale: "Inactive code should not affect macro state"
+      target: process_directive
+      violation_examples:
+        - code: "define_macro(name, body); // without checking is_active()"
+          problem: "Defines macro even when inside #if 0"
+      location:
+        file: src/frontend/preprocessor/pipeline.rs
+    status: planned
+
+  # ============================================================================
+  # TIER 3: FUNCTION-LEVEL SPECIFICATIONS - macro_defs.rs
+  # ============================================================================
+
+  - annotation:
+      type: function_signature
+      tag: macro_defs.expand_text
+      signature:
+        name: expand_text
+        params:
+          - name: text
+            type: "&str"
+          - name: expanding
+            type: "&mut FxHashSet<String>"
+            description: "Currently expanding macros (blue-paint set)"
+        returns:
+          type: String
+          description: "Text with all macros expanded"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: macro_defs.expand_text.all_expanded
+      text: "All defined macros in text are recursively expanded"
+      target: expand_text
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: macro_defs.expand_text.blue_paint_respected
+      text: "Macros in 'expanding' set are NOT re-expanded (blue-painted)"
+      target: expand_text
+      examples:
+        valid:
+          - value: "#define A A\\nA expands to: \\x01A"
+            why: "Self-referential macro blue-painted"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: macro_defs.expand_text.never_infinite_recursion
+      text: "NEVER cause infinite recursion or stack overflow"
+      category: resource_leak
+      rationale: "Recursive macros must be detected and blue-painted"
+      target: expand_text
+      violation_examples:
+        - code: "expand_text(body, expanding) // without adding to expanding"
+          problem: "Allows recursive expansion of same macro"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: function_signature
+      tag: macro_defs.expand_function_macro
+      signature:
+        name: expand_function_macro
+        params:
+          - name: mac
+            type: "&MacroDef"
+          - name: args_raw
+            type: "Vec<&str>"
+          - name: expanding
+            type: "&mut FxHashSet<String>"
+        returns:
+          type: String
+          description: "Expanded macro body with args substituted"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: requires
+      tag: macro_defs.expand_function_macro.is_function_like
+      text: "mac.is_function_like must be true"
+      target: expand_function_macro
+      examples:
+        valid:
+          - value: "MacroDef { is_function_like: true, params: vec![\"a\"], ... }"
+            why: "Properly configured function macro"
+        invalid:
+          - value: "MacroDef { is_function_like: false, ... }"
+            why: "Not a function macro"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: requires
+      tag: macro_defs.expand_function_macro.arg_count
+      text: "Argument count must match parameter count (or variadic with >= required)"
+      target: expand_function_macro
+      examples:
+        valid:
+          - value: "F(a,b) called as F(1,2)"
+            why: "2 params, 2 args"
+          - value: "V(a,...) called as V(1) or V(1,2,3)"
+            why: "Variadic accepts 1+ args"
+        invalid:
+          - value: "F(a,b) called as F(1)"
+            why: "2 params, only 1 arg"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: macro_defs.expand_function_macro.args_prescanned
+      text: "Arguments not adjacent to # or ## are macro-expanded before substitution"
+      target: expand_function_macro
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: macro_defs.expand_function_macro.stringify_correct
+      text: "#param produces double-quoted string with proper escaping"
+      target: expand_function_macro
+      examples:
+        valid:
+          - value: "#define S(x) #x called as S(hello) produces \"hello\""
+            why: "Stringification wraps in quotes"
+          - value: "S(a\"b) produces \"a\\\"b\""
+            why: "Embedded quotes escaped"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: macro_defs.expand_function_macro.paste_correct
+      text: "a ## b concatenates tokens with paste-protection markers"
+      target: expand_function_macro
+      examples:
+        valid:
+          - value: "#define P(a,b) a##b called as P(foo,bar) produces foobar"
+            why: "Tokens concatenated"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: macro_defs.expand_function_macro.never_double_expand
+      text: "NEVER expand pasted tokens during same substitution pass"
+      category: state_corruption
+      rationale: "Paste results are wrapped in protection markers to prevent re-substitution"
+      target: expand_function_macro
+      violation_examples:
+        - code: "// expand pasted result immediately without markers"
+          problem: "Would cause double substitution of param names"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: function_signature
+      tag: macro_defs.parse_macro_args
+      signature:
+        name: parse_macro_args
+        params:
+          - name: text
+            type: "&str"
+          - name: start
+            type: "usize"
+            description: "Position after opening ("
+        returns:
+          type: "(Vec<&str>, usize)"
+          description: "(arguments, position after closing ))"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: requires
+      tag: macro_defs.parse_macro_args.starts_after_paren
+      text: "start must be positioned right after the opening ("
+      target: parse_macro_args
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: macro_defs.parse_macro_args.balanced
+      text: "Returns at balanced closing ), respecting nested parens"
+      target: parse_macro_args
+      examples:
+        valid:
+          - value: "F(a(b),c) parses to [\"a(b)\", \"c\"]"
+            why: "Nested parens don't split args"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: macro_defs.parse_macro_args.strings_skipped
+      text: "Commas and parens inside string/char literals do not affect parsing"
+      target: parse_macro_args
+      examples:
+        valid:
+          - value: "F(\",\") parses to [\"\\\",\\\"\"]"
+            why: "Comma inside string not treated as separator"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: macro_defs.parse_macro_args.never_unbalanced
+      text: "NEVER return with unbalanced parentheses (must find closing ))"
+      category: silent_failure
+      rationale: "Unbalanced args would corrupt expansion"
+      target: parse_macro_args
+      violation_examples:
+        - code: "return (args, text.len()) // when ) not found"
+          problem: "Returns incomplete args, downstream undefined"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: function_signature
+      tag: macro_defs.handle_stringify_and_paste
+      signature:
+        name: handle_stringify_and_paste
+        params:
+          - name: body
+            type: "&str"
+          - name: args_raw
+            type: "&[&str]"
+          - name: params
+            type: "&[String]"
+        returns:
+          type: "Cow<str>"
+          description: "Body with # and ## processed"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: macro_defs.handle_stringify_and_paste.cow_borrowed
+      text: "Returns Cow::Borrowed when body contains no # characters"
+      target: handle_stringify_and_paste
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: macro_defs.handle_stringify_and_paste.never_misparse_string
+      text: "NEVER treat # inside string literal as stringification operator"
+      category: state_corruption
+      rationale: "String contents must be preserved verbatim"
+      target: handle_stringify_and_paste
+      violation_examples:
+        - code: "// scanning for # without skipping string literals"
+          problem: "Would stringify content that's already a string"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: function_signature
+      tag: macro_defs.would_paste_tokens
+      signature:
+        name: would_paste_tokens
+        params:
+          - name: left
+            type: "char"
+          - name: right
+            type: "char"
+        returns:
+          type: bool
+          description: "True if adjacent chars would form unintended token"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: macro_defs.would_paste_tokens.detects_operators
+      text: "Returns true for pairs that form multi-char operators or comments"
+      target: would_paste_tokens
+      examples:
+        valid:
+          - value: "('/', '/') -> true"
+            why: "Would form // comment"
+          - value: "('+', '+') -> true"
+            why: "Would form ++"
+          - value: "('<', '<') -> true"
+            why: "Would form <<"
+          - value: "('a', 'b') -> false"
+            why: "No special operator formed"
+      location:
+        file: src/frontend/preprocessor/macro_defs.rs
+    status: planned
+
+  # ============================================================================
+  # TIER 3: FUNCTION-LEVEL SPECIFICATIONS - conditionals.rs
+  # ============================================================================
+
+  - annotation:
+      type: function_signature
+      tag: conditionals.eval_const_expr
+      signature:
+        name: eval_const_expr
+        params:
+          - name: expr
+            type: "&str"
+        returns:
+          type: i64
+          description: "Evaluated expression value"
+      location:
+        file: src/frontend/preprocessor/conditionals.rs
+    status: planned
+
+  - annotation:
+      type: requires
+      tag: conditionals.eval_const_expr.preprocessed
+      text: "Expression must have defined() and __has_* already resolved to 0/1"
+      target: eval_const_expr
+      location:
+        file: src/frontend/preprocessor/conditionals.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: conditionals.eval_const_expr.precedence
+      text: "Operator precedence matches C standard"
+      target: eval_const_expr
+      examples:
+        valid:
+          - value: "1+2*3 evaluates to 7"
+            why: "Multiplication before addition"
+          - value: "1||0&&0 evaluates to 1"
+            why: "|| lower precedence than &&"
+      location:
+        file: src/frontend/preprocessor/conditionals.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: conditionals.eval_const_expr.suffixes
+      text: "Integer literal suffixes (U, L, LL, ULL) affect signedness"
+      target: eval_const_expr
+      location:
+        file: src/frontend/preprocessor/conditionals.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: conditionals.eval_const_expr.never_float
+      text: "NEVER attempt floating-point evaluation"
+      category: silent_failure
+      rationale: "C preprocessor expressions are integer-only"
+      target: eval_const_expr
+      violation_examples:
+        - code: "parse::<f64>(token)"
+          problem: "Would accept non-standard floating literals"
+      location:
+        file: src/frontend/preprocessor/conditionals.rs
+    status: planned
+
+  - annotation:
+      type: function_signature
+      tag: conditionals.conditional_stack_push
+      signature:
+        name: push
+        params:
+          - name: self
+            type: "&mut ConditionalStack"
+          - name: condition
+            type: bool
+        returns:
+          type: "()"
+      location:
+        file: src/frontend/preprocessor/conditionals.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: conditionals.conditional_stack_push.tracks_parent
+      text: "New entry tracks whether parent context is active"
+      target: push
+      location:
+        file: src/frontend/preprocessor/conditionals.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: conditionals.conditional_stack_push.tracks_taken
+      text: "Tracks whether any branch in this #if chain was taken"
+      target: push
+      location:
+        file: src/frontend/preprocessor/conditionals.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: conditionals.conditional_stack_push.never_overflow
+      text: "NEVER allow unbounded stack growth"
+      category: resource_leak
+      rationale: "Malicious input could exhaust memory"
+      target: push
+      violation_examples:
+        - code: "stack.push(state) // without depth check"
+          problem: "10000 nested #if would allocate unbounded"
+      location:
+        file: src/frontend/preprocessor/conditionals.rs
+    status: planned
+
+  # ============================================================================
+  # TIER 3: FUNCTION-LEVEL SPECIFICATIONS - expr_eval.rs
+  # ============================================================================
+
+  - annotation:
+      type: function_signature
+      tag: expr_eval.resolve_defined_in_expr
+      signature:
+        name: resolve_defined_in_expr
+        params:
+          - name: expr
+            type: "&str"
+          - name: macro_table
+            type: "&MacroTable"
+        returns:
+          type: String
+          description: "Expression with defined() etc. replaced with 0/1"
+      location:
+        file: src/frontend/preprocessor/expr_eval.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: expr_eval.resolve_defined_in_expr.defined_resolved
+      text: "defined(X) and defined X replaced with 1 if X defined, 0 otherwise"
+      target: resolve_defined_in_expr
+      examples:
+        valid:
+          - value: "defined(FOO) with FOO defined -> 1"
+            why: "Macro exists"
+          - value: "defined BAR with BAR undefined -> 0"
+            why: "Macro doesn't exist"
+      location:
+        file: src/frontend/preprocessor/expr_eval.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: expr_eval.resolve_defined_in_expr.has_builtin_resolved
+      text: "__has_builtin(X) replaced with 1 for supported builtins, 0 otherwise"
+      target: resolve_defined_in_expr
+      examples:
+        valid:
+          - value: "__has_builtin(__builtin_va_start) -> 1"
+            why: "Supported builtin"
+          - value: "__has_builtin(__builtin_unknown) -> 0"
+            why: "Unsupported builtin"
+      location:
+        file: src/frontend/preprocessor/expr_eval.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: expr_eval.resolve_defined_in_expr.has_include_resolved
+      text: "__has_include(X) replaced with 1 if file exists, 0 otherwise"
+      target: resolve_defined_in_expr
+      location:
+        file: src/frontend/preprocessor/expr_eval.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: expr_eval.resolve_defined_in_expr.never_expand_arg
+      text: "NEVER macro-expand the argument to defined()"
+      category: state_corruption
+      rationale: "defined(X) must test X literally, not its expansion"
+      target: resolve_defined_in_expr
+      violation_examples:
+        - code: "// expand(arg) before checking is_defined"
+          problem: "defined(A) where A expands to B would test B, not A"
+      location:
+        file: src/frontend/preprocessor/expr_eval.rs
+    status: planned
+
+  - annotation:
+      type: function_signature
+      tag: expr_eval.replace_remaining_idents_with_zero
+      signature:
+        name: replace_remaining_idents_with_zero
+        params:
+          - name: expr
+            type: "&str"
+        returns:
+          type: String
+          description: "Expression with unknown identifiers replaced with 0"
+      location:
+        file: src/frontend/preprocessor/expr_eval.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: expr_eval.replace_remaining_idents_with_zero.per_standard
+      text: "Unknown identifiers evaluate to 0 per C standard"
+      target: replace_remaining_idents_with_zero
+      examples:
+        valid:
+          - value: "FOO + BAR with neither defined -> 0 + 0"
+            why: "C standard specifies this behavior"
+          - value: "true -> 1, false -> 0"
+            why: "Special case for C99 boolean"
+      location:
+        file: src/frontend/preprocessor/expr_eval.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: expr_eval.replace_remaining_idents_with_zero.never_replace_in_strings
+      text: "NEVER replace identifiers inside string literals"
+      category: state_corruption
+      rationale: "String contents are not identifiers"
+      target: replace_remaining_idents_with_zero
+      violation_examples:
+        - code: "// replacing IDENT in \"IDENT\" with 0"
+          problem: "Would corrupt string literal"
+      location:
+        file: src/frontend/preprocessor/expr_eval.rs
+    status: planned
+
+  # ============================================================================
+  # TIER 3: FUNCTION-LEVEL SPECIFICATIONS - includes.rs
+  # ============================================================================
+
+  - annotation:
+      type: function_signature
+      tag: includes.resolve_include
+      signature:
+        name: resolve_include
+        params:
+          - name: self
+            type: "&Preprocessor"
+          - name: path
+            type: "&str"
+          - name: is_system
+            type: bool
+        returns:
+          type: "Option<PathBuf>"
+          description: "Resolved file path or None if not found"
+      location:
+        file: src/frontend/preprocessor/includes.rs
+    status: planned
+
+  - annotation:
+      type: requires
+      tag: includes.resolve_include.path_not_empty
+      text: "Path must not be empty"
+      target: resolve_include
+      examples:
+        invalid:
+          - value: "#include \"\""
+            why: "Empty path invalid"
+      location:
+        file: src/frontend/preprocessor/includes.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: includes.resolve_include.quoted_search_order
+      text: "Quoted includes (#include \"x\") search: current dir, source dir, -iquote, -I, -isystem, system, -idirafter"
+      target: resolve_include
+      location:
+        file: src/frontend/preprocessor/includes.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: includes.resolve_include.system_search_order
+      text: "System includes (#include <x>) search: -I, -isystem, system, -idirafter (skip current/source dir)"
+      target: resolve_include
+      location:
+        file: src/frontend/preprocessor/includes.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: includes.resolve_include.cached
+      text: "Results are cached to avoid repeated filesystem stat() calls"
+      target: resolve_include
+      location:
+        file: src/frontend/preprocessor/includes.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: includes.resolve_include.never_canonicalize
+      text: "NEVER use canonicalize() - use make_absolute() to preserve symlinks"
+      category: state_corruption
+      rationale: "GCC behavior: search relative to symlink location, not target"
+      target: resolve_include
+      violation_examples:
+        - code: "path.canonicalize()"
+          problem: "Resolves symlinks, changes search semantics"
+      location:
+        file: src/frontend/preprocessor/includes.rs
+    status: planned
+
+  - annotation:
+      type: function_signature
+      tag: includes.detect_include_guard
+      signature:
+        name: detect_include_guard
+        params:
+          - name: source
+            type: "&str"
+        returns:
+          type: "Option<String>"
+          description: "Guard macro name or None if no guard detected"
+      location:
+        file: src/frontend/preprocessor/includes.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: includes.detect_include_guard.pattern
+      text: "Detects pattern: #ifndef GUARD\\n#define GUARD\\n...\\n#endif"
+      target: detect_include_guard
+      location:
+        file: src/frontend/preprocessor/includes.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: includes.detect_include_guard.conservative
+      text: "Returns None for files with #else/#elif at outermost level, code before #ifndef, or content after #endif"
+      target: detect_include_guard
+      location:
+        file: src/frontend/preprocessor/includes.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: includes.detect_include_guard.never_false_positive
+      text: "NEVER return a guard name when file doesn't follow the exact pattern"
+      category: state_corruption
+      rationale: "False positive would skip re-inclusion incorrectly"
+      target: detect_include_guard
+      violation_examples:
+        - code: "// return guard without checking for code after #endif"
+          problem: "Would miss content that should be included"
+      location:
+        file: src/frontend/preprocessor/includes.rs
+    status: planned
+
+  # ============================================================================
+  # TIER 3: FUNCTION-LEVEL SPECIFICATIONS - text_processing.rs
+  # ============================================================================
+
+  - annotation:
+      type: function_signature
+      tag: text_processing.join_continued_lines
+      signature:
+        name: join_continued_lines
+        params:
+          - name: source
+            type: "&str"
+        returns:
+          type: "Cow<str>"
+          description: "Source with backslash-newline sequences removed"
+      location:
+        file: src/frontend/preprocessor/text_processing.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: text_processing.join_continued_lines.removes_continuation
+      text: "Backslash-newline (\\\\n) sequences are removed, joining lines"
+      target: join_continued_lines
+      examples:
+        valid:
+          - value: "a\\\\nb becomes ab"
+            why: "Lines joined"
+          - value: "a\\\\\\nb becomes a\\nb (second backslash preserved)"
+            why: "Only trailing backslash triggers continuation"
+      location:
+        file: src/frontend/preprocessor/text_processing.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: text_processing.join_continued_lines.cow_borrowed
+      text: "Returns Cow::Borrowed when source has no backslash-newline"
+      target: join_continued_lines
+      location:
+        file: src/frontend/preprocessor/text_processing.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: text_processing.join_continued_lines.never_allocate_unnecessarily
+      text: "NEVER allocate new String when source has no continuations"
+      category: resource_leak
+      rationale: "Most source has no continuations; avoid allocation overhead"
+      target: join_continued_lines
+      violation_examples:
+        - code: "source.to_string().replace(\"\\\\\\n\", \"\")"
+          problem: "Always allocates even when no replacement needed"
+      location:
+        file: src/frontend/preprocessor/text_processing.rs
+    status: planned
+
+  - annotation:
+      type: function_signature
+      tag: text_processing.strip_block_comments
+      signature:
+        name: strip_block_comments
+        params:
+          - name: source
+            type: "&str"
+        returns:
+          type: "(Cow<str>, Option<LineMap>)"
+          description: "Source with /* */ replaced by space, optional line map"
+      location:
+        file: src/frontend/preprocessor/text_processing.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: text_processing.strip_block_comments.replaced_with_space
+      text: "Block comments replaced with single space per C11 5.1.1.2"
+      target: strip_block_comments
+      examples:
+        valid:
+          - value: "a /* comment */ b becomes a   b"
+            why: "Comment replaced with single space"
+      location:
+        file: src/frontend/preprocessor/text_processing.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: text_processing.strip_block_comments.line_map_correct
+      text: "LineMap correctly maps output lines to original line numbers for multi-line comments"
+      target: strip_block_comments
+      location:
+        file: src/frontend/preprocessor/text_processing.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: text_processing.strip_block_comments.never_strip_in_string
+      text: "NEVER strip /* */ inside string or character literals"
+      category: state_corruption
+      rationale: "String contents must be preserved verbatim"
+      target: strip_block_comments
+      violation_examples:
+        - code: "// search for /* without skipping string literals"
+          problem: "Would corrupt strings like \"/* not a comment */\""
+      location:
+        file: src/frontend/preprocessor/text_processing.rs
+    status: planned
+
+  - annotation:
+      type: function_signature
+      tag: text_processing.strip_line_comment
+      signature:
+        name: strip_line_comment
+        params:
+          - name: line
+            type: "&str"
+        returns:
+          type: "Cow<str>"
+          description: "Line with // comment removed"
+      location:
+        file: src/frontend/preprocessor/text_processing.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: text_processing.strip_line_comment.removes_comment
+      text: "Everything from // to end of line removed"
+      target: strip_line_comment
+      examples:
+        valid:
+          - value: "int x; // comment becomes int x; "
+            why: "Comment removed"
+      location:
+        file: src/frontend/preprocessor/text_processing.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: text_processing.strip_line_comment.never_strip_in_string
+      text: "NEVER strip // inside string literals"
+      category: state_corruption
+      rationale: "String contents must be preserved"
+      target: strip_line_comment
+      violation_examples:
+        - code: "line.split(\"//\").next()"
+          problem: "Would corrupt strings like \"http://example.com\""
+      location:
+        file: src/frontend/preprocessor/text_processing.rs
+    status: planned
+
+  # ============================================================================
+  # TIER 3: FUNCTION-LEVEL SPECIFICATIONS - pragmas.rs
+  # ============================================================================
+
+  - annotation:
+      type: function_signature
+      tag: pragmas.handle_pragma
+      signature:
+        name: handle_pragma
+        params:
+          - name: self
+            type: "&mut Preprocessor"
+          - name: pragma_text
+            type: "&str"
+        returns:
+          type: "Option<String>"
+          description: "Synthetic token text to emit, or None"
+      location:
+        file: src/frontend/preprocessor/pragmas.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: pragmas.handle_pragma.once_recorded
+      text: "#pragma once marks file in pragma_once_files set"
+      target: handle_pragma
+      location:
+        file: src/frontend/preprocessor/pragmas.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: pragmas.handle_pragma.pack_emits_token
+      text: "#pragma pack(...) emits __ccc_pack_* synthetic token"
+      target: handle_pragma
+      examples:
+        valid:
+          - value: "#pragma pack(4) emits __ccc_pack_set_4 ;"
+            why: "Parser recognizes this token"
+      location:
+        file: src/frontend/preprocessor/pragmas.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: pragmas.handle_pragma.weak_recorded
+      text: "#pragma weak adds to weak_pragmas side-channel"
+      target: handle_pragma
+      location:
+        file: src/frontend/preprocessor/pragmas.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: pragmas.handle_pragma.unknown_ignored
+      text: "Unrecognized pragmas silently ignored (return None)"
+      target: handle_pragma
+      location:
+        file: src/frontend/preprocessor/pragmas.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: pragmas.handle_pragma.never_emit_in_asm_mode
+      text: "NEVER emit pack/visibility synthetic tokens when asm_mode is true"
+      category: side_effect
+      rationale: "Assembler doesn't understand these C parser constructs"
+      target: handle_pragma
+      violation_examples:
+        - code: "emit_token(\"__ccc_pack_set_4\") // without checking asm_mode"
+          problem: "Would cause assembler errors"
+      location:
+        file: src/frontend/preprocessor/pragmas.rs
+    status: planned
+
+  # ============================================================================
+  # TIER 3: FUNCTION-LEVEL SPECIFICATIONS - predefined_macros.rs
+  # ============================================================================
+
+  - annotation:
+      type: function_signature
+      tag: predefined_macros.define_predefined_macros
+      signature:
+        name: define_predefined_macros
+        params:
+          - name: macro_table
+            type: "&mut MacroTable"
+        returns:
+          type: "()"
+      location:
+        file: src/frontend/preprocessor/predefined_macros.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: predefined_macros.define_predefined_macros.standard_c
+      text: "Defines __STDC__, __STDC_VERSION__, __STDC_HOSTED__"
+      target: define_predefined_macros
+      location:
+        file: src/frontend/preprocessor/predefined_macros.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: predefined_macros.define_predefined_macros.gcc_compat
+      text: "Defines __GNUC__=14, __GNUC_MINOR__=2, __VERSION__"
+      target: define_predefined_macros
+      location:
+        file: src/frontend/preprocessor/predefined_macros.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: predefined_macros.define_predefined_macros.sizeof
+      text: "Defines __SIZEOF_POINTER__, __SIZEOF_INT__, __SIZEOF_LONG__, etc."
+      target: define_predefined_macros
+      location:
+        file: src/frontend/preprocessor/predefined_macros.rs
+    status: planned
+
+  - annotation:
+      type: function_signature
+      tag: predefined_macros.set_target
+      signature:
+        name: set_target
+        params:
+          - name: self
+            type: "&mut Preprocessor"
+          - name: target
+            type: "&str"
+            description: "\"x86_64\", \"aarch64\", \"riscv64\", or \"i686\""
+        returns:
+          type: "()"
+      location:
+        file: src/frontend/preprocessor/predefined_macros.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: predefined_macros.set_target.arch_macros
+      text: "Defines architecture-specific macros for target"
+      target: set_target
+      examples:
+        valid:
+          - value: "set_target(\"x86_64\") defines __x86_64__, __amd64__"
+            why: "x86_64 architecture macros"
+          - value: "set_target(\"aarch64\") defines __aarch64__, __ARM_NEON"
+            why: "aarch64 architecture macros"
+      location:
+        file: src/frontend/preprocessor/predefined_macros.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: predefined_macros.set_target.never_leave_stale
+      text: "NEVER leave macros from previous target defined"
+      category: state_corruption
+      rationale: "Switching target should give clean macro state for new arch"
+      target: set_target
+      violation_examples:
+        - code: "// define new macros without undefining old"
+          problem: "Both __x86_64__ and __aarch64__ would be defined"
+      location:
+        file: src/frontend/preprocessor/predefined_macros.rs
+    status: planned
+
+  # ============================================================================
+  # TIER 3: FUNCTION-LEVEL SPECIFICATIONS - utils.rs
+  # ============================================================================
+
+  - annotation:
+      type: function_signature
+      tag: utils.is_ident_start
+      signature:
+        name: is_ident_start
+        params:
+          - name: b
+            type: u8
+        returns:
+          type: bool
+          description: "True if byte can start C identifier"
+      location:
+        file: src/frontend/preprocessor/utils.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: utils.is_ident_start.correct
+      text: "Returns true for [a-zA-Z_], false otherwise"
+      target: is_ident_start
+      examples:
+        valid:
+          - value: "is_ident_start(b'a') -> true"
+            why: "Lowercase letter"
+          - value: "is_ident_start(b'_') -> true"
+            why: "Underscore"
+          - value: "is_ident_start(b'0') -> false"
+            why: "Digit cannot start identifier"
+      location:
+        file: src/frontend/preprocessor/utils.rs
+    status: planned
+
+  - annotation:
+      type: function_signature
+      tag: utils.is_ident_cont
+      signature:
+        name: is_ident_cont
+        params:
+          - name: b
+            type: u8
+          - name: asm_mode
+            type: bool
+        returns:
+          type: bool
+          description: "True if byte can continue C identifier"
+      location:
+        file: src/frontend/preprocessor/utils.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: utils.is_ident_cont.correct
+      text: "Returns true for [a-zA-Z0-9_] always, $ when !asm_mode"
+      target: is_ident_cont
+      examples:
+        valid:
+          - value: "is_ident_cont(b'$', false) -> true"
+            why: "$ allowed in normal mode"
+          - value: "is_ident_cont(b'$', true) -> false"
+            why: "$ disallowed in asm mode for $MACRO expansion"
+      location:
+        file: src/frontend/preprocessor/utils.rs
+    status: planned
+
+  - annotation:
+      type: function_signature
+      tag: utils.bytes_to_str
+      signature:
+        name: bytes_to_str
+        params:
+          - name: bytes
+            type: "&[u8]"
+        returns:
+          type: "&str"
+          description: "UTF-8 string from ASCII bytes (unchecked)"
+      location:
+        file: src/frontend/preprocessor/utils.rs
+    status: planned
+
+  - annotation:
+      type: requires
+      tag: utils.bytes_to_str.ascii_only
+      text: "Bytes must be valid ASCII (0x00-0x7F)"
+      target: bytes_to_str
+      examples:
+        valid:
+          - value: "b\"identifier\""
+            why: "ASCII identifier"
+        invalid:
+          - value: "b\"caf\\xE9\""
+            why: "Non-ASCII byte would produce invalid UTF-8"
+      location:
+        file: src/frontend/preprocessor/utils.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: utils.bytes_to_str.never_on_non_ascii
+      text: "NEVER call on bytes containing non-ASCII values"
+      category: state_corruption
+      rationale: "Unchecked conversion would produce invalid UTF-8"
+      target: bytes_to_str
+      violation_examples:
+        - code: "bytes_to_str(&content[start..end]) // without ASCII check"
+          problem: "Could pass non-ASCII bytes, UB in safe Rust"
+      location:
+        file: src/frontend/preprocessor/utils.rs
+    status: planned
+
+  # ============================================================================
+  # TIER 4: COMPOSITIONAL SPECIFICATIONS
+  # ============================================================================
+
+  - annotation:
+      type: coupling
+      tag: coupling.macro_expansion_pipeline
+      text: "Macro expansion must produce text that lexer can tokenize"
+      modules:
+        - src/frontend/preprocessor/macro_defs.rs
+        - src/frontend/lexer/scan.rs
+      expr: "macro_output ∈ valid_c_token_sequences"
+      when_violated: "Lexer produces error tokens or incorrect tokenization"
+    status: planned
+
+  - annotation:
+      type: coupling
+      tag: coupling.line_markers_source_manager
+      text: "Line markers in output must be parseable by SourceManager::build_line_map"
+      modules:
+        - src/frontend/preprocessor/pipeline.rs
+        - src/common/source.rs
+      expr: "line_marker_format == '# <num> \"<file>\" [flags]'"
+      when_violated: "Source locations in error messages are wrong"
+    status: planned
+
+  - annotation:
+      type: coupling
+      tag: coupling.pragma_tokens_lexer
+      text: "Synthetic pragma tokens must be recognized by Lexer::try_pragma_pack_token"
+      modules:
+        - src/frontend/preprocessor/pragmas.rs
+        - src/frontend/lexer/scan.rs
+      expr: "pragma_token ∈ {__ccc_pack_*, __ccc_visibility_*}"
+      when_violated: "Pragma directives have no effect"
+    status: planned
+
+  - annotation:
+      type: composition
+      tag: preprocessor_composition
+      text: "Preprocessor phases compose to achieve full preprocessing"
+      composes:
+        - text_processing.join_continued_lines
+        - text_processing.strip_block_comments
+        - pipeline.process_directive
+        - macro_defs.expand_text
+      achieves: feature.preprocessor
+      data_flow: |
+        1. Raw source enters join_continued_lines
+        2. Joined source enters strip_block_comments
+        3. For each line: process_directive OR expand_text
+        4. Results accumulated with line markers
+        5. Strip internal markers and return
+    status: planned
+
+  # ============================================================================
+  # TIER 5: COMPATIBILITY SPECIFICATIONS
+  # ============================================================================
+
+  - annotation:
+      type: compatibility
+      tag: compatibility.driver_integration
+      text: "Preprocessor must integrate with existing Driver::configure_preprocessor"
+      existing_spec: driver.configure_preprocessor (src/driver/pipeline.rs:777)
+      new_spec: preprocessor.public_api
+      relationship: extends
+      breaking_changes: []
+      migration: []
+    status: planned
+
+  - annotation:
+      type: compatibility
+      tag: compatibility.lexer_input
+      text: "Preprocessor output must be valid input for existing Lexer"
+      existing_spec: lexer.tokenize (src/frontend/lexer/scan.rs:27)
+      new_spec: pipeline.preprocess
+      relationship: independent
+      breaking_changes:
+        - "Must not produce tokens that confuse lexer (e.g., invalid UTF-8)"
+      migration: []
+    status: planned
+
+  # ============================================================================
+  # TEST SPECIFICATIONS
+  # ============================================================================
+
+  - annotation:
+      type: test_spec
+      tag: test.object_macro_expansion
+      category: unit
+      given:
+        - "Preprocessor with #define X 42"
+      when: "preprocess('int a = X;')"
+      then:
+        - "Output contains 'int a = 42;'"
+      verifies:
+        - macro_defs.expand_text.all_expanded
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.function_macro_expansion
+      category: unit
+      given:
+        - "Preprocessor with #define F(a,b) ((a)+(b))"
+      when: "preprocess('F(1,2)')"
+      then:
+        - "Output contains '((1)+(2))'"
+      verifies:
+        - macro_defs.expand_function_macro.args_prescanned
+        - macro_defs.expand_function_macro.stringify_correct
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.recursive_macro_prevention
+      category: unit
+      given:
+        - "Preprocessor with #define A A"
+      when: "preprocess('A')"
+      then:
+        - "Output contains 'A' (not infinitely expanded)"
+        - "No panic or stack overflow"
+      verifies:
+        - macro_defs.expand_text.blue_paint_respected
+        - macro_defs.expand_text.never_infinite_recursion
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.conditional_compilation
+      category: unit
+      given:
+        - "Source with #ifdef FOO ... #else ... #endif"
+        - "FOO is not defined"
+      when: "preprocess(source)"
+      then:
+        - "#else branch content included"
+        - "#ifdef branch content excluded (blank lines)"
+      verifies:
+        - conditionals.conditional_stack_push.tracks_taken
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.include_search_order
+      category: integration
+      given:
+        - "File 'test.h' exists in -I path"
+        - "Different 'test.h' exists in current dir"
+        - '#include "test.h"'
+      when: "preprocess(source)"
+      then:
+        - "Current dir test.h is included (quoted search order)"
+      verifies:
+        - includes.resolve_include.quoted_search_order
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.include_guard_optimization
+      category: unit
+      given:
+        - "Header with #ifndef GUARD / #define GUARD / #endif pattern"
+        - "Two #include directives for same header"
+      when: "preprocess(source)"
+      then:
+        - "Header content appears once"
+        - "Guard detected and optimization applied"
+      verifies:
+        - includes.detect_include_guard.pattern
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.stringification
+      category: unit
+      given:
+        - "#define S(x) #x"
+      when: "preprocess('S(hello)')"
+      then:
+        - 'Output contains "hello"'
+      verifies:
+        - macro_defs.expand_function_macro.stringify_correct
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.token_pasting
+      category: unit
+      given:
+        - "#define P(a,b) a##b"
+      when: "preprocess('P(foo,bar)')"
+      then:
+        - "Output contains 'foobar'"
+      verifies:
+        - macro_defs.expand_function_macro.paste_correct
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.variadic_comma_elision
+      category: unit
+      given:
+        - "#define DBG(fmt, ...) printf(fmt, ## __VA_ARGS__)"
+      when: "preprocess('DBG(\"hello\")')"
+      then:
+        - 'Output contains printf("hello") without trailing comma'
+      verifies:
+        - macro_defs.expand_function_macro.args_prescanned
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.expression_evaluation
+      category: unit
+      given:
+        - "#if 1+2*3 == 7"
+      when: "preprocess('#if 1+2*3 == 7\\nyes\\n#endif')"
+      then:
+        - "yes is included"
+      verifies:
+        - conditionals.eval_const_expr.precedence
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.predefined_macros
+      category: integration
+      given:
+        - "Preprocessor with x86_64 target"
+      when: "preprocess('__GNUC__')"
+      then:
+        - "Output contains '14'"
+      verifies:
+        - predefined_macros.define_predefined_macros.gcc_compat
+    status: planned
+
+  # ============================================================================
+  # FAILURE MODE SPECIFICATIONS
+  # ============================================================================
+
+  - annotation:
+      type: failure_mode
+      tag: failure.error_directive
+      trigger: "#error \"message\" encountered"
+      response:
+        action: "Add to errors[] with file:line:col"
+        continue: true
+      recovery:
+        automatic: true
+        strategy: "Continue processing remaining source"
+    status: planned
+
+  - annotation:
+      type: failure_mode
+      tag: failure.missing_include
+      trigger: "#include file not found in any search path"
+      response:
+        action: "Add to errors[] with file:line:col"
+        continue: true
+      recovery:
+        automatic: true
+        strategy: "Emit empty expansion, continue processing"
+    status: planned
+
+  - annotation:
+      type: failure_mode
+      tag: failure.unbalanced_conditional
+      trigger: "#endif without matching #if, or EOF with unclosed #if"
+      response:
+        action: "Add to errors[] with location"
+        continue: true
+      recovery:
+        automatic: true
+        strategy: "Pop/ignore stack entries as needed"
+    status: planned
+
+  - annotation:
+      type: failure_mode
+      tag: failure.include_depth_exceeded
+      trigger: "Include nesting exceeds 200 levels"
+      response:
+        action: "Add to errors[] indicating circular or deep nesting"
+        continue: false
+      recovery:
+        automatic: false
+        strategy: "Abort include processing"
+    status: planned
+
+compositionality:
+  vertical:
+    status: pass
+    gaps: []
+    checked:
+      - "AC1 (line splicing) achieved by text_processing.join_continued_lines"
+      - "AC2 (comments) achieved by text_processing.strip_block_comments + strip_line_comment"
+      - "AC3-5 (macros) achieved by macro_defs.expand_* functions"
+      - "AC6 (conditionals) achieved by conditionals.ConditionalStack + eval_const_expr"
+      - "AC7-8 (includes) achieved by includes.resolve_include + detect_include_guard"
+      - "AC9 (predefined) achieved by predefined_macros.define_predefined_macros"
+      - "AC10 (pragmas) achieved by pragmas.handle_pragma"
+      - "AC11-12 (output) achieved by pipeline.preprocess"
+
+  horizontal:
+    status: pass
+    issues: []
+    checked:
+      - "MacroTable used consistently across macro_defs, conditionals, expr_eval"
+      - "PreprocessorDiagnostic type matches DiagnosticEngine expectations"
+      - "Line marker format matches SourceManager::build_line_map parser"
+      - "Synthetic pragma tokens match Lexer::try_pragma_pack_token"
+
+  temporal:
+    status: pass
+    cycles: []
+    checked:
+      - "utils.rs has no dependencies (implements first)"
+      - "text_processing depends only on utils"
+      - "macro_defs depends only on utils"
+      - "conditionals, expr_eval, builtin_macros depend on macro_defs"
+      - "includes, pragmas depend on macro_defs"
+      - "predefined_macros depends on macro_defs + builtin_macros"
+      - "pipeline depends on all above"
+      - "mod.rs depends only on pipeline"
+
+  compatibility:
+    status: pass
+    conflicts: []
+
+metadata:
+  generated_by: aretta-plan
+  timestamp: "2026-02-16T00:00:00Z"
+  user_confirmed: true
+  feature_complexity: high
+  estimated_loc: 4000
+  estimated_functions: 86
