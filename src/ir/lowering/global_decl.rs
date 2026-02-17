@@ -116,7 +116,7 @@ impl Lowerer {
                     };
                     let layout_copy = self.types.borrow_struct_layouts()
                         .get(&new_key)
-                        .map(|l| l.as_ref().clone());
+                        .cloned();
                     if let Some(layout) = layout_copy {
                         self.types.insert_struct_layout_scoped_from_ref(&old_key, layout);
                     }

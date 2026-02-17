@@ -164,7 +164,7 @@ impl Lowerer {
                     layout.size = (layout.size + mask) & !mask;
                 }
             }
-            self.types.insert_struct_layout_from_ref(&key, layout);
+            self.types.insert_struct_layout_from_ref(&key, std::rc::Rc::new(layout));
         }
     }
 

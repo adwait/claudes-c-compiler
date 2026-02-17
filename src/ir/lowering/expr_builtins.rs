@@ -209,7 +209,7 @@ impl Lowerer {
                 let arg_types: Vec<IrType> = args.iter().map(|a| self.get_expr_type(a)).collect();
                 let arg_vals: Vec<Operand> = args.iter().map(|a| self.lower_expr(a)).collect();
                 let dest = self.fresh_value();
-                let libc_sig = self.func_meta.sigs.get(libc_name.as_str());
+                let libc_sig = self.func_meta.sigs.get(&libc_name.to_string());
                 let variadic = libc_sig.is_some_and(|s| s.is_variadic);
                 let n_fixed = if variadic {
                     libc_sig.map(|s| s.param_types.len()).unwrap_or(arg_vals.len())
@@ -219,7 +219,7 @@ impl Lowerer {
                     .unwrap_or(crate::common::types::target_int_ir_type());
                 let struct_arg_sizes = vec![None; arg_vals.len()];
                 self.emit(Instruction::Call {
-                    func: libc_name.clone(),
+                    func: libc_name.to_string(),
                     info: CallInfo {
                         dest: Some(dest), args: arg_vals, arg_types,
                         return_type, is_variadic: variadic, num_fixed_args: n_fixed,
@@ -463,6 +463,15 @@ impl Lowerer {
                     // Non-zero levels: return NULL (matching GCC behavior for non-optimized)
                     Some(Operand::Const(IrConst::I64(0)))
                 }
+            }
+            // All other intrinsics not yet implemented: evaluate args for side effects
+            // and return a dummy value
+            _ => {
+                for arg in args {
+                    self.lower_expr(arg);
+                }
+                // Return a dummy value (0) for unimplemented intrinsics
+                Some(Operand::Const(IrConst::I64(0)))
             }
         }
     }

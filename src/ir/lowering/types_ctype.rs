@@ -318,7 +318,7 @@ impl Lowerer {
                 let id = self.types.next_anon_struct_id();
                 format!("__anon_struct_{}", id)
             };
-            self.types.insert_struct_layout_scoped_from_ref(&key, layout);
+            self.types.insert_struct_layout_scoped_from_ref(&key, std::rc::Rc::new(layout));
             self.types.invalidate_ctype_cache_scoped_from_ref(&key);
             let result = wrap(key.clone());
             self.types.ctype_cache.borrow_mut().insert(key, result.clone());
@@ -340,13 +340,13 @@ impl Lowerer {
             }
             // Forward declaration: insert an empty layout if not already present
             if self.types.borrow_struct_layouts().get(&key).is_none() {
-                let empty_layout = StructLayout {
+                let empty_layout = std::rc::Rc::new(StructLayout {
                     fields: Vec::new(),
                     size: 0,
                     align: 1,
                     is_union,
                     is_transparent_union: false,
-                };
+                });
                 self.types.insert_struct_layout_from_ref(&key, empty_layout);
             }
             let result = wrap(key.clone());
@@ -356,13 +356,13 @@ impl Lowerer {
             // Anonymous forward declaration (no name, no fields)
             let id = self.types.next_anon_struct_id();
             let key = format!("__anon_struct_{}", id);
-            let empty_layout = StructLayout {
+            let empty_layout = std::rc::Rc::new(StructLayout {
                 fields: Vec::new(),
                 size: 0,
                 align: 1,
                 is_union,
                 is_transparent_union: false,
-            };
+            });
             self.types.insert_struct_layout_from_ref(&key, empty_layout);
             wrap(key)
         }
