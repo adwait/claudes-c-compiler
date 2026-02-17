@@ -1,0 +1,780 @@
+feature:
+  name: sema-module
+  description: "Semantic analysis module for C compiler frontend - information gathering pass that collects type metadata, constant values, and function signatures for the IR lowerer"
+
+specifications:
+  # ════════════════════════════════════════════════════════════════════════════
+  # TIER 1: FEATURE-LEVEL SPECIFICATIONS
+  # ════════════════════════════════════════════════════════════════════════════
+
+  - annotation:
+      type: feature
+      tag: feature.sema_module
+      text: "Semantic analysis pass that walks AST to collect type info, annotate expressions, and emit diagnostics"
+      acceptance_criteria:
+        - "Given valid C AST, when analyze() runs, then SemaResult contains complete function signatures, type context, expr types, and const values"
+        - "Given undeclared identifier, when referenced, then emit error 'undeclared identifier X'"
+        - "Given incomplete struct in variable def, when processed, then emit error 'storage size isn't known'"
+        - "Given invalid member access, when processed, then emit error 'type has no member named field'"
+        - "Given negative array size, when processed, then emit error 'size of array is negative'"
+        - "Given pointer/float incompatibility, when in assignment, then emit error per C11 6.5.16.1p1"
+        - "Given non-void function without return, when analyzed, then emit -Wreturn-type warning"
+        - "Given call to unknown function, when analyzed, then emit -Wimplicit-function-declaration warning"
+      scope:
+        in:
+          - "SemanticAnalyzer struct with new(), analyze(), into_result()"
+          - "SemaResult with functions, type_context, expr_types, const_values"
+          - "TypeContext with undo-log scope management"
+          - "ExprTypeChecker for all 43 Expr variants"
+          - "SemaConstEval for compile-time evaluation"
+          - "builtins.rs static database"
+          - "-Wreturn-type control flow analysis"
+          - "Implicit function declaration handling"
+        out:
+          - "Full type checking (deferred to lowerer)"
+          - "Redeclaration checking (future enhancement)"
+          - "Control flow validation for break/continue/case"
+          - "VLA support in constant evaluation"
+      examples:
+        success:
+          - description: "Complete analysis of simple function"
+            input: "int main() { return 0; }"
+            output: "SemaResult with functions['main'], expr_types for 0"
+          - description: "Function with parameters"
+            input: "int add(int a, int b) { return a + b; }"
+            output: "SemaResult with function signature, expr_types for a, b, a+b"
+        failure:
+          - description: "Undeclared identifier"
+            input: "int f() { return x; }"
+            error: { code: "UNDECLARED", message: "undeclared identifier 'x'" }
+          - description: "Incomplete struct"
+            input: "struct S; struct S x;"
+            error: { code: "INCOMPLETE_TYPE", message: "storage size of 'struct S' isn't known" }
+    status: planned
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # TIER 2: INTERFACE SPECIFICATIONS (Module Boundaries)
+  # ════════════════════════════════════════════════════════════════════════════
+
+  - annotation:
+      type: api_contract
+      tag: sema.public_interface
+      text: "SemanticAnalyzer public API"
+      interface:
+        methods:
+          - name: "new"
+            signature: "pub fn new() -> Self"
+            description: "Create analyzer with fresh symbol table and pre-populated implicit functions"
+          - name: "set_diagnostics"
+            signature: "pub fn set_diagnostics(&mut self, engine: DiagnosticEngine)"
+            description: "Attach diagnostic engine for error reporting"
+          - name: "analyze"
+            signature: "pub fn analyze(&mut self, tu: &TranslationUnit) -> Result<(), usize>"
+            description: "Walk AST, returns Ok(()) on success or Err(error_count)"
+          - name: "take_diagnostics"
+            signature: "pub fn take_diagnostics(&mut self) -> DiagnosticEngine"
+            description: "Reclaim diagnostic engine after analysis"
+          - name: "into_result"
+            signature: "pub fn into_result(self) -> SemaResult"
+            description: "Consume analyzer and return collected results"
+      location:
+        file: src/frontend/sema/analysis.rs
+    status: planned
+
+  - annotation:
+      type: api_contract
+      tag: sema.result_struct
+      text: "SemaResult output structure consumed by lowerer"
+      interface:
+        struct: SemaResult
+        fields:
+          - name: "functions"
+            type: "FxHashMap<String, FunctionInfo>"
+            description: "Function signatures (defined, declared, and implicit)"
+          - name: "type_context"
+            type: "TypeContext"
+            description: "Struct layouts, typedefs, enum constants"
+          - name: "expr_types"
+            type: "FxHashMap<ExprId, CType>"
+            description: "Per-expression type annotations"
+          - name: "const_values"
+            type: "FxHashMap<ExprId, IrConst>"
+            description: "Pre-computed constant expression values"
+      location:
+        file: src/frontend/sema/mod.rs
+    status: planned
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # TIER 3: FUNCTION SPECIFICATIONS
+  # ════════════════════════════════════════════════════════════════════════════
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # analysis.rs Functions
+  # ─────────────────────────────────────────────────────────────────────────────
+
+  - annotation:
+      type: function_signature
+      tag: analysis.semantic_analyzer
+      signature:
+        name: SemanticAnalyzer
+        fields:
+          - name: symbol_table
+            type: SymbolTable
+            description: "Scoped variable/function name resolution"
+          - name: result
+            type: SemaResult
+            description: "Accumulated output for lowerer"
+          - name: enum_counter
+            type: i64
+            description: "Auto-incrementing counter for enum variant values"
+          - name: diagnostics
+            type: "RefCell<DiagnosticEngine>"
+            description: "Error/warning reporting (RefCell for &self methods)"
+          - name: defined_structs
+            type: "RefCell<FxHashSet<String>>"
+            description: "Structs with full definitions (not just forward-decls)"
+      location:
+        file: src/frontend/sema/analysis.rs
+    status: planned
+
+  - annotation:
+      type: requires
+      tag: analyze.valid_ast
+      text: "AST must be from successful parse (no syntax errors)"
+      target: SemanticAnalyzer::analyze
+      examples:
+        valid:
+          - value: "TranslationUnit from Parser::parse() that returned no errors"
+            why: "Parser validated syntax"
+        invalid:
+          - value: "Hand-constructed AST with invalid spans"
+            why: "May have inconsistent structure"
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: analyze.complete_walk
+      text: "All AST nodes visited exactly once in bottom-up order"
+      target: SemanticAnalyzer::analyze
+      location:
+        file: src/frontend/sema/analysis.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: analyze.result_populated
+      text: "SemaResult contains entries for all functions, all expressions with inferable types, all evaluable constants"
+      target: SemanticAnalyzer::analyze
+      location:
+        file: src/frontend/sema/analysis.rs
+    status: planned
+
+  - annotation:
+      type: never
+      tag: analyze.panic
+      text: "NEVER panic on malformed or unusual AST structures"
+      category: silent_failure
+      rationale: "Robustness - emit diagnostic and continue"
+      target: SemanticAnalyzer::analyze
+      violation_examples:
+        - code: "panic!(\"unexpected AST node\")"
+          problem: "Crashes compiler instead of reporting error"
+    status: planned
+
+  - annotation:
+      type: never
+      tag: analyze.leak_engine
+      text: "NEVER drop DiagnosticEngine without returning it to caller"
+      category: resource_leak
+      rationale: "Caller needs engine for continued compilation"
+      target: SemanticAnalyzer
+      violation_examples:
+        - code: "std::mem::drop(self.diagnostics.take())"
+          problem: "Loses diagnostic state and source manager"
+    status: planned
+
+  - annotation:
+      type: requires
+      tag: analyze_expr.valid_expr
+      text: "Expression must be from parsed AST with valid spans"
+      target: SemanticAnalyzer::analyze_expr
+      examples:
+        valid:
+          - value: "Expr from Parser output"
+            why: "Has valid span for error reporting"
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: analyze_expr.annotated
+      text: "After analyze_expr, expr_types contains entry for this expression"
+      target: SemanticAnalyzer::analyze_expr
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: analyze_expr.children_first
+      text: "Child expressions are analyzed before parent (bottom-up)"
+      target: SemanticAnalyzer::analyze_expr
+    status: planned
+
+  - annotation:
+      type: never
+      tag: analyze_expr.skip_children
+      text: "NEVER skip analyzing child expressions"
+      category: state_corruption
+      rationale: "Would leave expr_types incomplete"
+      target: SemanticAnalyzer::analyze_expr
+      violation_examples:
+        - code: "// skip analyzing binary op children\nself.annotate_expr_type(expr)"
+          problem: "Memoization cache won't have child types"
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: return_type_check.conservative
+      text: "Warning emitted if any code path might not return (may false-positive)"
+      target: SemanticAnalyzer::check_function_may_not_return
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: return_type_check.exempt_void
+      text: "Void functions never emit -Wreturn-type"
+      target: SemanticAnalyzer::check_function_may_not_return
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: return_type_check.exempt_noreturn
+      text: "Functions with __attribute__((noreturn)) never emit -Wreturn-type"
+      target: SemanticAnalyzer::check_function_may_not_return
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: return_type_check.exempt_main
+      text: "main() never emits -Wreturn-type (C99 5.1.2.2.3)"
+      target: SemanticAnalyzer::check_function_may_not_return
+    status: planned
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # type_context.rs Functions
+  # ─────────────────────────────────────────────────────────────────────────────
+
+  - annotation:
+      type: function_signature
+      tag: type_context.struct
+      signature:
+        name: TypeContext
+        fields:
+          - name: struct_layouts
+            type: "RefCell<FxHashMap<String, RcLayout>>"
+            description: "Struct/union field layouts indexed by tag name"
+          - name: enum_constants
+            type: "FxHashMap<String, i64>"
+            description: "Enum constant name-to-value mapping"
+          - name: typedefs
+            type: "FxHashMap<String, CType>"
+            description: "Typedef name-to-resolved-CType mapping"
+          - name: typedef_alignments
+            type: "FxHashMap<String, usize>"
+            description: "Per-typedef alignment overrides"
+          - name: function_typedefs
+            type: "FxHashMap<String, FunctionTypedefInfo>"
+            description: "Bare function typedefs"
+          - name: func_ptr_typedefs
+            type: "FxHashSet<String>"
+            description: "Typedef names that are function pointer types"
+          - name: func_ptr_typedef_info
+            type: "FxHashMap<String, FunctionTypedefInfo>"
+            description: "Function pointer typedef metadata"
+          - name: enum_typedefs
+            type: "FxHashSet<String>"
+            description: "Typedef names that alias enum types"
+          - name: packed_enum_types
+            type: "FxHashMap<String, EnumType>"
+            description: "Packed enum definitions"
+          - name: func_return_ctypes
+            type: "FxHashMap<String, CType>"
+            description: "Cached return types for known functions"
+          - name: ctype_cache
+            type: "RefCell<FxHashMap<String, CType>>"
+            description: "Cache for named struct/union CType resolution"
+          - name: scope_stack
+            type: "RefCell<Vec<TypeScopeFrame>>"
+            description: "Undo-log frames for scope management"
+          - name: anon_ctype_counter
+            type: "Cell<u32>"
+            description: "Counter for unique anonymous struct/union keys"
+      location:
+        file: src/frontend/sema/type_context.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: type_context.new.seeded
+      text: "TypeContext::new() seeds builtin typedefs for target platform"
+      target: TypeContext::new
+      examples:
+        valid:
+          - value: "size_t maps to ULong on LP64, UInt on ILP32"
+            why: "Platform-specific typedef"
+          - value: "int64_t maps to Long on LP64, LongLong on ILP32"
+            why: "Platform-specific typedef"
+    status: planned
+
+  - annotation:
+      type: requires
+      tag: scope.has_frame
+      text: "scope_stack must be non-empty before pop"
+      target: TypeContext::pop_scope
+      examples:
+        valid:
+          - value: "scope_stack.len() >= 1"
+            why: "Have frame to pop"
+        invalid:
+          - value: "scope_stack.is_empty()"
+            why: "Would panic on unwrap"
+            error: "PanicOnEmpty"
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: scope.balanced
+      text: "Every push_scope has matching pop_scope"
+      target: TypeContext
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: scope.restored
+      text: "After pop_scope, TypeContext state matches pre-push state"
+      target: TypeContext::pop_scope
+    status: planned
+
+  - annotation:
+      type: never
+      tag: scope.def_overwrite
+      text: "NEVER overwrite full struct definition with forward-declaration during pop_scope"
+      category: state_corruption
+      rationale: "Struct defined in inner scope should remain defined after scope exit"
+      target: TypeContext::pop_scope
+      violation_examples:
+        - code: "self.struct_layouts.insert(key, old_empty_layout)"
+          problem: "Would lose field information defined in inner scope"
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: anon_id.unique
+      text: "next_anon_struct_id returns monotonically increasing unique IDs"
+      target: TypeContext::next_anon_struct_id
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: insert_scoped.tracked
+      text: "Scoped insertions are tracked in current TypeScopeFrame for undo"
+      target: TypeContext::insert_typedef_scoped
+    status: planned
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # type_checker.rs Functions
+  # ─────────────────────────────────────────────────────────────────────────────
+
+  - annotation:
+      type: function_signature
+      tag: type_checker.struct
+      signature:
+        name: ExprTypeChecker
+        params:
+          - name: symbols
+            type: "&'a SymbolTable"
+            description: "Variable/function name lookup"
+          - name: types
+            type: "&'a TypeContext"
+            description: "Typedef and struct layout lookup"
+          - name: functions
+            type: "&'a FxHashMap<String, FunctionInfo>"
+            description: "Function signature lookup"
+          - name: expr_types
+            type: "Option<&'a FxHashMap<ExprId, CType>>"
+            description: "Memoization cache for O(1) lookups"
+      location:
+        file: src/frontend/sema/type_checker.rs
+    status: planned
+
+  - annotation:
+      type: requires
+      tag: type_check.valid_borrows
+      text: "All borrowed references must be valid for lifetime 'a"
+      target: ExprTypeChecker::infer_expr_ctype
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: type_check.all_variants
+      text: "All 43 Expr variants handled and return appropriate CType"
+      target: ExprTypeChecker::infer_expr_ctype
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: type_check.memoized
+      text: "Repeated calls for same ExprId use O(1) cache lookup"
+      target: ExprTypeChecker::infer_expr_ctype
+    status: planned
+
+  - annotation:
+      type: never
+      tag: type_check.mutate
+      text: "NEVER mutates any borrowed state"
+      category: state_corruption
+      rationale: "Type checking is a pure read operation"
+      target: ExprTypeChecker::infer_expr_ctype
+      violation_examples:
+        - code: "self.symbols.declare(Symbol{...})"
+          problem: "Would modify symbol table during read"
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: type_check.arithmetic_conversion
+      text: "Binary ops apply C11 6.3.1.8 usual arithmetic conversions"
+      target: ExprTypeChecker::infer_binary_op_type
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: type_check.integer_promotion
+      text: "Sub-int types promoted to int per C11 6.3.1.1"
+      target: ExprTypeChecker::infer_unary_op_type
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: type_check.sizeof_ulong
+      text: "sizeof and alignof always return CType::ULong"
+      target: ExprTypeChecker::infer_expr_ctype
+    status: planned
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # const_eval.rs Functions
+  # ─────────────────────────────────────────────────────────────────────────────
+
+  - annotation:
+      type: function_signature
+      tag: const_eval.struct
+      signature:
+        name: SemaConstEval
+        params:
+          - name: types
+            type: "&'a TypeContext"
+            description: "For sizeof struct lookups"
+          - name: symbols
+            type: "&'a SymbolTable"
+            description: "For const variable values"
+          - name: functions
+            type: "&'a FxHashMap<String, FunctionInfo>"
+            description: "For builtin return types"
+          - name: const_values
+            type: "Option<&'a FxHashMap<ExprId, IrConst>>"
+            description: "Memoization cache"
+          - name: expr_types
+            type: "Option<&'a FxHashMap<ExprId, CType>>"
+            description: "Type cache for proper signedness"
+      location:
+        file: src/frontend/sema/const_eval.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: const_eval.pure
+      text: "Constant evaluation has no side effects"
+      target: SemaConstEval::eval
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: const_eval.sizeof_accurate
+      text: "sizeof returns correct byte count for all CType variants"
+      target: SemaConstEval::eval_sizeof_type
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: const_eval.alignof_abi
+      text: "alignof returns ABI-correct alignment (differs i686 vs LP64)"
+      target: SemaConstEval::eval_alignof_type
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: const_eval.binop_signedness
+      text: "Binary ops preserve correct signedness for each operand"
+      target: SemaConstEval::eval_binop
+    status: planned
+
+  - annotation:
+      type: never
+      tag: const_eval.divide_zero
+      text: "NEVER panic on division by zero, return None instead"
+      category: silent_failure
+      rationale: "Runtime will handle; compile-time should gracefully fail"
+      target: SemaConstEval::eval
+      violation_examples:
+        - code: "left / right"
+          problem: "Panics if right is 0"
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: const_eval.enum_lookup
+      text: "Enum constants resolve to their i64 values"
+      target: SemaConstEval::eval
+    status: planned
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # builtins.rs Functions
+  # ─────────────────────────────────────────────────────────────────────────────
+
+  - annotation:
+      type: function_signature
+      tag: builtins.info_struct
+      signature:
+        name: BuiltinInfo
+        fields:
+          - name: kind
+            type: BuiltinKind
+            description: "LibcAlias, Identity, ConstantF64, or Intrinsic"
+      location:
+        file: src/frontend/sema/builtins.rs
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: builtins.complete_coverage
+      text: "is_builtin returns true for all __builtin_*, __atomic_*, __sync_*, _mm_* names"
+      target: is_builtin
+    status: planned
+
+  - annotation:
+      type: ensures
+      tag: builtins.correct_info
+      text: "get_builtin_info returns correct lowering behavior for each builtin"
+      target: get_builtin_info
+    status: planned
+
+  - annotation:
+      type: never
+      tag: builtins.unknown_panic
+      text: "NEVER panic for unknown builtin names, return None"
+      category: silent_failure
+      rationale: "May be user-defined function with builtin-like name"
+      target: get_builtin_info
+      violation_examples:
+        - code: "BUILTINS.get(name).unwrap()"
+          problem: "Panics for unknown names"
+    status: planned
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # TIER 4: COMPOSITIONAL SPECIFICATIONS
+  # ════════════════════════════════════════════════════════════════════════════
+
+  - annotation:
+      type: coupling
+      tag: sema_lowerer.type_context
+      text: "TypeContext ownership transfers from sema to lowerer"
+      modules:
+        - src/frontend/sema/mod.rs
+        - src/ir/lowering/lower.rs
+      when_violated: "Lowerer cannot resolve struct layouts or typedefs"
+    status: planned
+
+  - annotation:
+      type: coupling
+      tag: sema_lowerer.expr_types
+      text: "Lowerer uses expr_types as O(1) fallback for type inference"
+      modules:
+        - src/frontend/sema/analysis.rs
+        - src/ir/lowering/expr_types.rs
+      when_violated: "Lowerer falls back to expensive re-inference"
+    status: planned
+
+  - annotation:
+      type: coupling
+      tag: sema_lowerer.const_values
+      text: "Lowerer uses const_values as O(1) fast path for constant eval"
+      modules:
+        - src/frontend/sema/const_eval.rs
+        - src/ir/lowering/const_eval.rs
+      when_violated: "Lowerer re-evaluates already-evaluated constants"
+    status: planned
+
+  - annotation:
+      type: composition
+      tag: sema_pipeline
+      text: "Sema fits between parser and lowerer in compilation pipeline"
+      composes:
+        - feature.sema_module
+        - sema.public_interface
+        - sema.result_struct
+      achieves: feature.sema_module
+      data_flow: |
+        1. Parser produces TranslationUnit AST
+        2. Sema walks AST, populates SemaResult
+        3. Lowerer receives SemaResult by ownership
+        4. Lowerer uses type_context, expr_types, const_values during IR gen
+    status: planned
+
+  # ════════════════════════════════════════════════════════════════════════════
+  # TIER 5: TEST SPECIFICATIONS
+  # ════════════════════════════════════════════════════════════════════════════
+
+  - annotation:
+      type: test_spec
+      tag: test.undeclared_identifier
+      category: unit
+      given:
+        - "TranslationUnit with function referencing undeclared 'x'"
+      when: "analyze() is called"
+      then:
+        - "Returns Err(1)"
+        - "DiagnosticEngine contains error 'undeclared identifier'"
+      verifies:
+        - analyze.complete_walk
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.incomplete_struct
+      category: unit
+      given:
+        - "TranslationUnit with 'struct S; struct S x;'"
+      when: "analyze() is called"
+      then:
+        - "Returns Err(1)"
+        - "DiagnosticEngine contains error 'storage size isn't known'"
+      verifies:
+        - analyze.complete_walk
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.scope_push_pop
+      category: unit
+      given:
+        - "TypeContext with typedef 't' = Int"
+        - "Push scope, insert typedef 't' = Double"
+      when: "pop_scope() is called"
+      then:
+        - "typedefs['t'] == Int"
+      verifies:
+        - scope.restored
+        - scope.balanced
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.expr_type_memoization
+      category: unit
+      given:
+        - "ExprTypeChecker with populated expr_types cache"
+        - "Deeply nested binary expression (100+ levels)"
+      when: "infer_expr_ctype called multiple times"
+      then:
+        - "Each call is O(1) after first"
+        - "No exponential blowup"
+      verifies:
+        - type_check.memoized
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.return_type_warning
+      category: integration
+      given:
+        - "TranslationUnit with 'int f() { }'"
+      when: "analyze() is called"
+      then:
+        - "DiagnosticEngine contains warning '-Wreturn-type'"
+      verifies:
+        - return_type_check.conservative
+    status: planned
+
+  - annotation:
+      type: test_spec
+      tag: test.sizeof_eval
+      category: unit
+      given:
+        - "SemaConstEval with TypeContext containing struct { int a; double b; }"
+      when: "eval_sizeof_type for struct called"
+      then:
+        - "Returns 16 on LP64 (8-byte alignment padding)"
+        - "Returns 12 on ILP32 (4-byte alignment)"
+      verifies:
+        - const_eval.sizeof_accurate
+    status: planned
+
+compositionality:
+  vertical:
+    status: pass
+    gaps: []
+    checked:
+      - "AC1 (complete analysis) → analyze.complete_walk + analyze.result_populated"
+      - "AC2 (undeclared identifier) → analyze_expr.annotated + diagnostic emission"
+      - "AC3 (incomplete struct) → analyze_declaration + defined_structs check"
+      - "AC4 (invalid member) → type_check.all_variants + diagnostic emission"
+      - "AC5 (negative array) → eval_const_expr_as_usize + diagnostic emission"
+      - "AC6 (pointer/float) → check_pointer_float_conversion"
+      - "AC7 (-Wreturn-type) → return_type_check.* specs"
+      - "AC8 (implicit decl) → analyze_expr identifier resolution"
+  horizontal:
+    status: pass
+    issues: []
+    checked:
+      - "ExprTypeChecker borrows immutably from TypeContext, SymbolTable, functions"
+      - "SemaConstEval borrows immutably from same sources"
+      - "SemanticAnalyzer owns mutable SemaResult, others only borrow"
+      - "TypeContext uses RefCell for interior mutability where needed"
+  temporal:
+    status: pass
+    cycles: []
+    checked:
+      - "type_context.rs has no sema dependencies (can build first)"
+      - "builtins.rs has no sema dependencies (can build second)"
+      - "const_eval.rs depends only on type_context (can build third)"
+      - "type_checker.rs depends on type_context, builtins (can build fourth)"
+      - "analysis.rs depends on all above (can build fifth)"
+      - "mod.rs depends on all above (can build sixth)"
+
+metadata:
+  generated_by: aretta-plan
+  timestamp: "2026-02-16T00:00:00Z"
+  user_confirmed: true
+  implementation_order:
+    - order: 1
+      module: type_context.rs
+      dependencies: ["common/types.rs", "common/fx_hash.rs"]
+      checkpoint: "CP1"
+    - order: 2
+      module: builtins.rs
+      dependencies: []
+      checkpoint: "CP1"
+    - order: 3
+      module: const_eval.rs
+      dependencies: ["type_context.rs", "common/const_arith.rs", "common/const_eval.rs"]
+      checkpoint: "CP2"
+    - order: 4
+      module: type_checker.rs
+      dependencies: ["type_context.rs", "builtins.rs"]
+      checkpoint: "CP3"
+    - order: 5
+      module: analysis.rs
+      dependencies: ["type_context.rs", "builtins.rs", "const_eval.rs", "type_checker.rs"]
+      checkpoint: "CP4"
+    - order: 6
+      module: mod.rs
+      dependencies: ["analysis.rs"]
+      checkpoint: "CP5"
