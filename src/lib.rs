@@ -2,13 +2,30 @@
 
 pub(crate) mod common;
 pub(crate) mod frontend;
+
+#[cfg(feature = "charon")]
+pub(crate) mod ir {
+    pub(crate) mod constants;
+    pub(crate) mod reexports {
+        pub use super::constants::*;
+    }
+}
+
+#[cfg(not(feature = "charon"))]
 pub(crate) mod ir;
+
+#[cfg(not(feature = "charon"))]
 pub(crate) mod passes;
+
+#[cfg(not(feature = "charon"))]
 pub mod backend;
+
+#[cfg(not(feature = "charon"))]
 pub mod driver;
 
 /// Shared entry point for all compiler binaries. Spawns the real work on a
 /// thread with a large stack so deeply recursive C files don't overflow.
+#[cfg(not(feature = "charon"))]
 pub fn compiler_main() {
     const STACK_SIZE: usize = 64 * 1024 * 1024; // 64 MB
     let builder = std::thread::Builder::new().stack_size(STACK_SIZE);
@@ -43,3 +60,7 @@ pub fn compiler_main() {
         }
     }
 }
+
+/// Stub for Charon builds: no-op entry point so the crate compiles.
+#[cfg(feature = "charon")]
+pub fn compiler_main() {}

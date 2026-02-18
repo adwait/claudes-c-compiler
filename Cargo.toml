@@ -26,6 +26,10 @@ name = "ccc-i686"
 path = "src/bin/ccc_i686.rs"
 
 [features]
+default = []
+# Minimal build for Charon LLBC extraction: only common + frontend + ir/constants.
+# Use: cargo build --no-default-features --features charon
+charon = []
 # Allow GCC as a linker fallback. When enabled and GCC is used, a warning is printed.
 gcc_linker = []
 # Allow GCC as an assembler fallback. When enabled and GCC is used, a warning is printed.
